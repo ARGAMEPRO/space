@@ -39,6 +39,10 @@
   const MIN_W = 90;
   const MIN_H = 70;
 
+  const CONFIG = window.SPACE_CONFIG || {};
+  const API = String(CONFIG.api || '').replace(/\/$/, '');
+  let boardId = new URLSearchParams(location.search).get('b') || '';
+
   /* ============================ утилиты ============================== */
 
   const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-3);
@@ -75,7 +79,29 @@
     });
   }
 
+  async function ensureBoard() {
+    if (!API || boardId) return boardId;
+    const r = await fetch(API + '/api/boards', { method: 'POST' });
+    if (!r.ok) throw new Error('board');
+    const data = await r.json();
+    boardId = data.id;
+    const url = new URL(location.href);
+    url.searchParams.set('b', boardId);
+    history.replaceState(null, '', url);
+    return boardId;
+  }
+
   async function putMedia(id, blob) {
+    if (API) {
+      await ensureBoard();
+      const r = await fetch(`${API}/api/boards/${boardId}/media?mid=${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: { 'content-type': blob.type || 'application/octet-stream' },
+        body: blob,
+      });
+      if (!r.ok) throw new Error('upload');
+      return;
+    }
     try {
       await idb('media', 'readwrite', s => s.put(blob, id));
     } catch (err) {
@@ -101,15 +127,30 @@
     statusEl.style.color = '#c9a7a7';
   }
 
+  async function saveNow() {
+    if (API) {
+      await ensureBoard();
+      const r = await fetch(`${API}/api/boards/${boardId}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ doc: serialize() }),
+      });
+      if (!r.ok) throw new Error('save');
+      flash('сохранено');
+      return;
+    }
+    await idb('state', 'readwrite', s => s.put(serialize(), 'board'));
+    flash('сохранено');
+  }
+
   function scheduleSave() {
-    if (!persistOK) { noteNoStorage(); return; }
+    if (!API && !persistOK) { noteNoStorage(); return; }
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
       try {
-        await idb('state', 'readwrite', s => s.put(serialize(), 'board'));
-        flash('сохранено');
+        await saveNow();
       } catch (err) {
-        flash('не удалось сохранить');
+        flash(API ? 'сервер не отвечает' : 'не удалось сохранить');
       }
     }, 500);
   }
@@ -844,6 +885,18 @@
   };
   document.getElementById('fit').onclick = fitAll;
 
+  document.getElementById('share').addEventListener('click', async () => {
+    try {
+      if (API) { await ensureBoard(); await saveNow(); }
+      const link = new URL(location.href);
+      if (API) link.searchParams.set('api', API);
+      await navigator.clipboard.writeText(link.toString());
+      flash(API ? 'ссылка скопирована' : 'локально: данные остаются в браузере');
+    } catch (err) {
+      flash('не удалось скопировать');
+    }
+  });
+
   // инструменты
   document.querySelectorAll('[data-add]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -912,8 +965,36 @@
 
   /* ============================== загрузка =========================== */
 
+  function finishLoad(doc) {
+    state.edges = (doc.edges || []).filter(e => nodeById(e.from) && nodeById(e.to));
+    if (doc.cam) state.cam = doc.cam;
+    applyCam();
+    renderEdges();
+    updateEmpty();
+  }
+
   async function boot() {
     applyCam();
+
+    if (API) {
+      if (!boardId) { updateEmpty(); return; }
+      try {
+        const r = await fetch(`${API}/api/boards/${boardId}`);
+        if (r.ok) {
+          const data = await r.json();
+          for (const raw of data.doc.nodes || []) {
+            if (raw.mediaId) mediaURLs.set(raw.mediaId, `${API}/api/media/${raw.mediaId}`);
+            createNode(raw);
+          }
+          finishLoad(data.doc);
+        }
+      } catch (err) {
+        flash('сервер недоступен');
+      }
+      updateEmpty();
+      return;
+    }
+
     try {
       db = await openDB();
       const saved = await idb('state', 'readonly', s => s.get('board'));
@@ -925,11 +1006,7 @@
           }
           createNode(raw);
         }
-        state.edges = (saved.edges || []).filter(e => nodeById(e.from) && nodeById(e.to));
-        if (saved.cam) state.cam = saved.cam;
-        applyCam();
-        renderEdges();
-        updateEmpty();
+        finishLoad(saved);
       }
     } catch (err) {
       persistOK = false;
