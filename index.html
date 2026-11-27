@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#07070a">
+<title>Пространство — холст для контента</title>
+<meta name="description" content="Бесконечный холст: фото, видео и текст в одном месте. Перетаскивайте файлы, редактируйте заметки, соединяйте блоки.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&family=Cormorant+Garamond:ital,wght@1,500;1,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="bg" aria-hidden="true">
+  <div class="bg-grid" id="bgGrid"></div>
+  <div class="glow glow-1"></div>
+  <div class="glow glow-2"></div>
+</div>
+
+<header class="bar">
+  <div class="bar-left">
+    <span class="badge">
+      <svg class="badge-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="4.5" width="19" height="15" rx="3.5" stroke="currentColor" stroke-width="1.6"/>
+        <path d="M6.5 9.5h6M6.5 13h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        <circle cx="16.6" cy="11.4" r="1.7" fill="currentColor"/>
+      </svg>
+      пространство
+    </span>
+  </div>
+
+  <div class="tools" role="toolbar" aria-label="Инструменты">
+    <button class="tool" data-add="text" title="Текст (T)">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M10 5v11" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      <span>текст</span>
+    </button>
+    <button class="tool" data-add="image" title="Фото">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2.5" stroke="currentColor" stroke-width="1.6"/><circle cx="7.6" cy="8.4" r="1.4" fill="currentColor"/><path d="M3.6 14l3.9-3.6 3 2.7 2.4-2.2 3.5 3.1" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg>
+      <span>фото</span>
+    </button>
+    <button class="tool" data-add="video" title="Видео">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="5" width="10" height="10" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 9l3.4-2.1v6.2L13.2 11z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      <span>видео</span>
+    </button>
+    <button class="tool" data-mode="link" title="Соединить два блока (L)">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="5.5" cy="14.5" r="2.4" stroke="currentColor" stroke-width="1.6"/><circle cx="14.5" cy="5.5" r="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M7.4 12.6c1.4-1.4 2.6-3.2 5.2-5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      <span>связь</span>
+    </button>
+  </div>
+
+  <div class="bar-right">
+    <div class="zoom">
+      <button id="zoomOut" aria-label="Уменьшить">−</button>
+      <button id="zoomLabel" aria-label="Сбросить масштаб" title="Сбросить масштаб">100%</button>
+      <button id="zoomIn" aria-label="Увеличить">+</button>
+    </div>
+    <button class="tool tool-ghost" id="fit" title="Показать всё (0)">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 8V4.8h3.2M16 8V4.8h-3.2M4 12v3.2h3.2M16 12v3.2h-3.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      <span>показать всё</span>
+    </button>
+  </div>
+</header>
+
+<main id="viewport" tabindex="-1">
+  <div id="stage">
+    <svg id="edges" aria-hidden="true">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M1 1.6 8 5l-6.9 3.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </marker>
+      </defs>
+      <g id="edgeLayer"></g>
+      <path id="ghost" class="ghost" d=""></path>
+    </svg>
+    <div id="nodes"></div>
+  </div>
+
+  <div class="empty" id="empty">
+    <p class="empty-eyebrow">холст пустой</p>
+    <h1>Кидайте сюда<br><span class="hand">что угодно</span></h1>
+    <p class="empty-lead">Фото, видео, текст. Перетащите файлы в окно или вставьте из буфера —
+      блоки можно двигать, растягивать и соединять линиями.</p>
+    <div class="empty-actions">
+      <button class="btn btn-primary" data-add="image">Добавить фото</button>
+      <button class="btn btn-ghost" data-add="text">Добавить текст</button>
+    </div>
+    <p class="empty-note">Всё сохраняется в этом браузере. Ничего не уходит на сервер.</p>
+  </div>
+
+  <div class="drop" id="drop" aria-hidden="true">
+    <div class="drop-inner">
+      <p>отпускайте</p>
+      <span>фото, видео, текст — всё подойдёт</span>
+    </div>
+  </div>
+</main>
+
+<footer class="hint">
+  <span>колесо — прокрутка</span>
+  <i>·</i>
+  <span>⌘/Ctrl + колесо — масштаб</span>
+  <i>·</i>
+  <span>пробел + тянуть — сдвиг</span>
+  <i>·</i>
+  <span>двойной клик — правка</span>
+  <i>·</i>
+  <span>delete — удалить</span>
+  <b id="status"></b>
+</footer>
+
+<input type="file" id="file" accept="image/*,video/*" multiple hidden>
+
+<script src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,952 @@
+/* Пространство — бесконечный холст для контента.
+   Без библиотек: камера, блоки, связи, автосохранение в IndexedDB. */
+(function () {
+  'use strict';
+
+  /* ============================ состояние ============================ */
+
+  const state = {
+    nodes: [],
+    edges: [],
+    cam: { x: 0, y: 0, z: 1 },
+    sel: null,        // выбранный блок
+    selEdge: null,    // выбранная связь
+    mode: 'select',   // select | link
+    linkFrom: null,   // от какого блока тянем связь
+  };
+
+  const mediaURLs = new Map();  // mediaId -> blob url
+  const nodeEls = new Map();    // nodeId -> element
+
+  let db = null;
+  let persistOK = true;   // false, если браузер не даёт хранилище (file://)
+  let gesture = null;
+  let saveTimer = null;
+  let rafEdges = null;
+
+  const viewport = document.getElementById('viewport');
+  const stage = document.getElementById('stage');
+  const nodesLayer = document.getElementById('nodes');
+  const edgeLayer = document.getElementById('edgeLayer');
+  const ghost = document.getElementById('ghost');
+  const emptyEl = document.getElementById('empty');
+  const dropEl = document.getElementById('drop');
+  const statusEl = document.getElementById('status');
+  const zoomLabel = document.getElementById('zoomLabel');
+  const bgGrid = document.getElementById('bgGrid');
+  const fileInput = document.getElementById('file');
+
+  const MIN_W = 90;
+  const MIN_H = 70;
+
+  /* ============================ утилиты ============================== */
+
+  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-3);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  function flash(text) {
+    statusEl.textContent = text;
+    clearTimeout(flash._t);
+    flash._t = setTimeout(() => { statusEl.textContent = ''; }, 1600);
+  }
+
+  /* ============================== база =============================== */
+
+  function openDB() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('space-cache', 1);
+      req.onupgradeneeded = () => {
+        const d = req.result;
+        if (!d.objectStoreNames.contains('media')) d.createObjectStore('media');
+        if (!d.objectStoreNames.contains('state')) d.createObjectStore('state');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function idb(store, mode, fn) {
+    return new Promise((resolve, reject) => {
+      if (!db) return reject(new Error('no db'));
+      const tx = db.transaction(store, mode);
+      const req = fn(tx.objectStore(store));
+      tx.oncomplete = () => resolve(req ? req.result : undefined);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function putMedia(id, blob) {
+    try {
+      await idb('media', 'readwrite', s => s.put(blob, id));
+    } catch (err) {
+      persistOK = false;
+      noteNoStorage();
+    }
+  }
+  const getMedia = id => idb('media', 'readonly', s => s.get(id));
+
+  function serialize() {
+    return {
+      cam: state.cam,
+      nodes: state.nodes.map(n => ({
+        id: n.id, type: n.type, x: n.x, y: n.y, w: n.w, h: n.h,
+        text: n.text || '', name: n.name || '', mediaId: n.mediaId || null,
+      })),
+      edges: state.edges.map(e => ({ id: e.id, from: e.from, to: e.to })),
+    };
+  }
+
+  function noteNoStorage() {
+    statusEl.textContent = 'сохранение недоступно: откройте через сервер';
+    statusEl.style.color = '#c9a7a7';
+  }
+
+  function scheduleSave() {
+    if (!persistOK) { noteNoStorage(); return; }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      try {
+        await idb('state', 'readwrite', s => s.put(serialize(), 'board'));
+        flash('сохранено');
+      } catch (err) {
+        flash('не удалось сохранить');
+      }
+    }, 500);
+  }
+
+  /* ============================== камера ============================= */
+
+  function applyCam() {
+    stage.style.transform = `translate(${state.cam.x}px,${state.cam.y}px) scale(${state.cam.z})`;
+    const z = state.cam.z;
+    bgGrid.style.backgroundSize = `${32 * z}px ${32 * z}px`;
+    bgGrid.style.backgroundPosition = `${state.cam.x}px ${state.cam.y}px`;
+    zoomLabel.textContent = Math.round(z * 100) + '%';
+  }
+
+  function toWorld(clientX, clientY) {
+    return {
+      x: (clientX - state.cam.x) / state.cam.z,
+      y: (clientY - state.cam.y) / state.cam.z,
+    };
+  }
+
+  function zoomAt(clientX, clientY, factor) {
+    const before = toWorld(clientX, clientY);
+    state.cam.z = clamp(state.cam.z * factor, 0.12, 3.5);
+    const after = toWorld(clientX, clientY);
+    state.cam.x += (after.x - before.x) * state.cam.z;
+    state.cam.y += (after.y - before.y) * state.cam.z;
+    applyCam();
+  }
+
+  function centerOfView() {
+    return toWorld(window.innerWidth / 2, window.innerHeight / 2);
+  }
+
+  function fitAll() {
+    if (!state.nodes.length) {
+      state.cam = { x: 0, y: 0, z: 1 };
+      applyCam();
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of state.nodes) {
+      minX = Math.min(minX, n.x);
+      minY = Math.min(minY, n.y);
+      maxX = Math.max(maxX, n.x + n.w);
+      maxY = Math.max(maxY, n.y + n.h);
+    }
+    const padX = Math.min(120, window.innerWidth * 0.1);
+    const padY = Math.min(140, window.innerHeight * 0.16);
+    const vw = window.innerWidth - padX * 2;
+    const vh = window.innerHeight - padY * 2;
+    const z = clamp(Math.min(vw / (maxX - minX), vh / (maxY - minY)), 0.12, 2);
+    state.cam.z = z;
+    state.cam.x = (window.innerWidth - (maxX - minX) * z) / 2 - minX * z;
+    state.cam.y = (window.innerHeight - (maxY - minY) * z) / 2 - minY * z + 18;
+    applyCam();
+    scheduleSave();
+  }
+
+  /* ============================== блоки ============================== */
+
+  function createNode(data) {
+    const node = {
+      id: data.id || uid(),
+      type: data.type || 'text',
+      x: data.x ?? 0,
+      y: data.y ?? 0,
+      w: data.w ?? 260,
+      h: data.h ?? 120,
+      text: data.text || '',
+      name: data.name || '',
+      mediaId: data.mediaId || null,
+    };
+    state.nodes.push(node);
+    buildNode(node);
+    updateEmpty();
+    return node;
+  }
+
+  function buildNode(node) {
+    const el = document.createElement('div');
+    el.className = 'node node-' + node.type;
+    el.dataset.id = node.id;
+
+    if (node.type === 'image' || node.type === 'video') {
+      const wrap = document.createElement('div');
+      wrap.className = 'node-media';
+      const url = mediaURLs.get(node.mediaId);
+      if (node.type === 'image') {
+        const img = document.createElement('img');
+        img.alt = node.name || '';
+        img.draggable = false;
+        if (url) img.src = url;
+        wrap.appendChild(img);
+      } else {
+        const video = document.createElement('video');
+        video.src = url || '';
+        video.preload = 'metadata';
+        video.playsInline = true;
+        video.loop = true;
+        wrap.appendChild(video);
+
+        const play = document.createElement('button');
+        play.className = 'node-play';
+        play.type = 'button';
+        play.setAttribute('aria-label', 'Смотреть');
+        play.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>';
+        play.addEventListener('click', ev => {
+          ev.stopPropagation();
+          if (video.paused) { video.play(); play.classList.add('is-playing'); }
+          else { video.pause(); play.classList.remove('is-playing'); }
+        });
+        wrap.appendChild(play);
+      }
+      const cap = document.createElement('div');
+      cap.className = 'node-caption';
+      cap.textContent = node.name || (node.type === 'image' ? 'фото' : 'видео');
+      wrap.appendChild(cap);
+      el.appendChild(wrap);
+    } else {
+      const text = document.createElement('div');
+      text.className = 'node-text';
+      text.textContent = node.text;
+      text.dataset.placeholder = 'текст';
+      if (!node.text) text.classList.add('is-empty');
+      el.appendChild(text);
+    }
+
+    for (const pos of ['nw', 'ne', 'sw', 'se']) {
+      const h = document.createElement('div');
+      h.className = 'handle ' + pos;
+      h.dataset.handle = pos;
+      el.appendChild(h);
+    }
+
+    const port = document.createElement('div');
+    port.className = 'port';
+    port.dataset.port = 'out';
+    el.appendChild(port);
+
+    nodesLayer.appendChild(el);
+    nodeEls.set(node.id, el);
+    node.el = el;
+    paintNode(node);
+    bindNode(node);
+  }
+
+  function paintNode(node) {
+    const el = node.el;
+    el.style.transform = `translate(${node.x}px,${node.y}px)`;
+    el.style.width = node.w + 'px';
+    el.style.height = node.h + 'px';
+  }
+
+  function nodeById(id) {
+    return state.nodes.find(n => n.id === id) || null;
+  }
+
+  function bringToFront(node) {
+    nodesLayer.appendChild(node.el);
+    const i = state.nodes.indexOf(node);
+    if (i >= 0) {
+      state.nodes.splice(i, 1);
+      state.nodes.push(node);
+    }
+  }
+
+  function updateEmpty() {
+    emptyEl.classList.toggle('is-hidden', state.nodes.length > 0);
+  }
+
+  function bindNode(node) {
+    const el = node.el;
+
+    el.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      const text = el.querySelector('.node-text');
+      if (text && text.isContentEditable) return;        // идёт правка текста
+      e.stopPropagation();
+
+      if (state.mode === 'link') {
+        pickForLink(node);
+        return;
+      }
+
+      if (e.target.dataset.port) {
+        startLink(node, e);
+        return;
+      }
+      if (e.target.dataset.handle) {
+        startResize(node, e, e.target.dataset.handle);
+        return;
+      }
+
+      select(node);
+      bringToFront(node);
+      startDrag(node, e);
+    });
+
+    el.addEventListener('dblclick', e => {
+      if (node.type !== 'text') return;
+      if (e.target.closest('.handle,.port')) return;
+      e.stopPropagation();
+      editText(node);
+    });
+  }
+
+  /* ============================ выделение ============================ */
+
+  function select(node) {
+    state.selEdge = null;
+    state.sel = node;
+    for (const [id, el] of nodeEls) el.classList.toggle('is-sel', !!node && id === node.id);
+    renderEdges();
+  }
+
+  function deselect() {
+    state.sel = null;
+    state.selEdge = null;
+    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    renderEdges();
+  }
+
+  /* ============================== тексты ============================= */
+
+  function editText(node) {
+    const text = node.el.querySelector('.node-text');
+    if (!text) return;
+    select(node);
+    text.contentEditable = 'true';
+    text.classList.remove('is-empty');
+    text.focus();
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    const onInput = () => {
+      node.text = text.textContent;
+      if (!node.text) text.classList.add('is-empty');
+      autoHeight(node);
+      scheduleEdges();
+    };
+    const onBlur = () => {
+      text.contentEditable = 'false';
+      node.text = text.textContent.trim();
+      text.textContent = node.text;
+      if (!node.text) text.classList.add('is-empty');
+      autoHeight(node);
+      text.removeEventListener('input', onInput);
+      text.removeEventListener('blur', onBlur);
+      scheduleSave();
+    };
+    text.addEventListener('input', onInput);
+    text.addEventListener('blur', onBlur);
+    text.addEventListener('keydown', e => {
+      if (e.key === 'Escape') { e.preventDefault(); text.blur(); }
+    });
+  }
+
+  function autoHeight(node) {
+    const text = node.el.querySelector('.node-text');
+    if (!text) return;
+    const need = text.scrollHeight;
+    if (need > node.h - 2) {
+      node.h = Math.min(need + 2, 4000);
+      paintNode(node);
+    }
+  }
+
+  /* ============================== жесты ============================== */
+
+  function startDrag(node, e) {
+    gesture = {
+      type: 'drag',
+      node,
+      startX: e.clientX,
+      startY: e.clientY,
+      nx: node.x,
+      ny: node.y,
+      moved: false,
+    };
+    node.el.classList.add('is-drag');
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  function startResize(node, e, corner) {
+    gesture = {
+      type: 'resize',
+      node,
+      corner,
+      startX: e.clientX,
+      startY: e.clientY,
+      w: node.w,
+      h: node.h,
+      nx: node.x,
+      ny: node.y,
+      ratio: node.w / node.h,
+    };
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  function startPan(e) {
+    gesture = { type: 'pan', startX: e.clientX, startY: e.clientY, cx: state.cam.x, cy: state.cam.y };
+    viewport.classList.add('is-panning');
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  function startLink(node, e) {
+    gesture = { type: 'link', from: node, to: null };
+    state.linkFrom = node;
+    ghost.style.display = '';
+    updateGhost(e.clientX, e.clientY);
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  function onGestureMove(e) {
+    if (!gesture) return;
+
+    if (gesture.type === 'pan') {
+      state.cam.x = gesture.cx + (e.clientX - gesture.startX);
+      state.cam.y = gesture.cy + (e.clientY - gesture.startY);
+      applyCam();
+      return;
+    }
+
+    if (gesture.type === 'drag') {
+      const dx = (e.clientX - gesture.startX) / state.cam.z;
+      const dy = (e.clientY - gesture.startY) / state.cam.z;
+      gesture.node.x = gesture.nx + dx;
+      gesture.node.y = gesture.ny + dy;
+      gesture.moved = gesture.moved || Math.abs(dx) + Math.abs(dy) > 2;
+      paintNode(gesture.node);
+      scheduleEdges();
+      return;
+    }
+
+    if (gesture.type === 'resize') {
+      const dx = (e.clientX - gesture.startX) / state.cam.z;
+      const dy = (e.clientY - gesture.startY) / state.cam.z;
+      const n = gesture.node;
+      const c = gesture.corner;
+      let w = gesture.w + (c.includes('e') ? dx : -dx);
+      let h = gesture.h + (c.includes('s') ? dy : -dy);
+
+      if (e.shiftKey && n.type !== 'text') {
+        h = Math.max(MIN_H, w / gesture.ratio);
+      }
+      n.w = Math.max(MIN_W, w);
+      n.h = Math.max(MIN_H, h);
+      if (c.includes('w')) n.x = gesture.nx + (gesture.w - n.w);
+      if (c.includes('n')) n.y = gesture.ny + (gesture.h - n.h);
+      paintNode(n);
+      scheduleEdges();
+      return;
+    }
+
+    if (gesture.type === 'link') {
+      updateGhost(e.clientX, e.clientY);
+      const over = document.elementFromPoint(e.clientX, e.clientY);
+      const target = over && over.closest('.node');
+      for (const el of nodeEls.values()) el.classList.remove('is-target');
+      gesture.to = null;
+      if (target && target !== gesture.from.el) {
+        target.classList.add('is-target');
+        gesture.to = nodeById(target.dataset.id);
+      }
+    }
+  }
+
+  function onGestureUp() {
+    if (!gesture) return;
+    window.removeEventListener('pointermove', onGestureMove);
+    viewport.classList.remove('is-panning');
+    ghost.style.display = 'none';
+    for (const el of nodeEls.values()) el.classList.remove('is-target', 'is-drag');
+
+    if (gesture.type === 'link') {
+      if (gesture.to) connect(gesture.from, gesture.to);
+      state.linkFrom = null;
+      if (state.mode === 'link') setMode('select');
+    }
+
+    if (gesture.type === 'drag' && gesture.moved) scheduleSave();
+    if (gesture.type === 'resize') scheduleSave();
+    if (gesture.type === 'pan') scheduleSave();
+
+    gesture = null;
+    renderEdges();
+  }
+
+  function updateGhost(cx, cy) {
+    const from = gesture.from;
+    const a = { x: from.x + from.w, y: from.y + from.h / 2 };
+    const b = toWorld(cx, cy);
+    ghost.setAttribute('d', curve(a, b));
+  }
+
+  /* ============================== связи ============================== */
+
+  function curve(a, b, vertical) {
+    if (vertical) {
+      const dy = Math.max(40, Math.abs(b.y - a.y) * 0.45);
+      const dir = b.y >= a.y ? 1 : -1;
+      return `M${a.x},${a.y} C${a.x},${a.y + dy * dir} ${b.x},${b.y - dy * dir} ${b.x},${b.y}`;
+    }
+    const dx = Math.max(40, Math.abs(b.x - a.x) * 0.45);
+    const dir = b.x >= a.x ? 1 : -1;
+    return `M${a.x},${a.y} C${a.x + dx * dir},${a.y} ${b.x - dx * dir},${b.y} ${b.x},${b.y}`;
+  }
+
+  // откуда и куда рисовать линию: сбоку, если блоки разнесены, иначе сверху/снизу
+  function anchors(from, to) {
+    const cy = n => n.y + n.h / 2;
+    const cx = n => n.x + n.w / 2;
+    if (to.x >= from.x + from.w) {
+      return [{ x: from.x + from.w, y: cy(from) }, { x: to.x, y: cy(to) }, false];
+    }
+    if (to.x + to.w <= from.x) {
+      return [{ x: from.x, y: cy(from) }, { x: to.x + to.w, y: cy(to) }, false];
+    }
+    const down = to.y >= from.y;
+    return [
+      { x: cx(from), y: from.y + (down ? from.h : 0) },
+      { x: cx(to), y: to.y + (down ? 0 : to.h) },
+      true,
+    ];
+  }
+
+  function connect(from, to) {
+    if (!from || !to || from.id === to.id) return;
+    const exists = state.edges.some(e =>
+      (e.from === from.id && e.to === to.id) || (e.from === to.id && e.to === from.id));
+    if (exists) { flash('уже связано'); return; }
+    state.edges.push({ id: uid(), from: from.id, to: to.id });
+    renderEdges();
+    scheduleSave();
+    flash('связано');
+  }
+
+  function scheduleEdges() {
+    if (rafEdges) return;
+    rafEdges = requestAnimationFrame(() => {
+      rafEdges = null;
+      renderEdges();
+    });
+  }
+
+  function renderEdges() {
+    edgeLayer.innerHTML = '';
+    for (const edge of state.edges) {
+      const from = nodeById(edge.from);
+      const to = nodeById(edge.to);
+      if (!from || !to) continue;
+
+      const [a, b, vertical] = anchors(from, to);
+      const d = curve(a, b, vertical);
+
+      const wrap = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      wrap.setAttribute('class', 'edge-wrap');
+
+      const hit = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      hit.setAttribute('d', d);
+      hit.setAttribute('class', 'edge-hit');
+      hit.addEventListener('pointerdown', ev => {
+        ev.stopPropagation();
+        selectEdge(edge);
+      });
+
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      line.setAttribute('d', d);
+      line.setAttribute('class', 'edge' + (state.selEdge === edge.id ? ' is-sel' : ''));
+
+      wrap.appendChild(hit);
+      wrap.appendChild(line);
+      edgeLayer.appendChild(wrap);
+    }
+    state.edges = state.edges.filter(e => nodeById(e.from) && nodeById(e.to));
+  }
+
+  function selectEdge(edge) {
+    state.sel = null;
+    state.selEdge = edge.id;
+    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    renderEdges();
+  }
+
+  /* ============================ удаление ============================= */
+
+  function removeSelected() {
+    if (state.selEdge) {
+      state.edges = state.edges.filter(e => e.id !== state.selEdge);
+      state.selEdge = null;
+      renderEdges();
+      scheduleSave();
+      return;
+    }
+    if (!state.sel) return;
+    const node = state.sel;
+    state.nodes = state.nodes.filter(n => n.id !== node.id);
+    state.edges = state.edges.filter(e => e.from !== node.id && e.to !== node.id);
+    nodeEls.delete(node.id);
+    node.el.remove();
+    state.sel = null;
+    renderEdges();
+    updateEmpty();
+    scheduleSave();
+  }
+
+  function duplicateSelected() {
+    if (!state.sel) return;
+    const n = state.sel;
+    const copy = createNode({
+      type: n.type, x: n.x + 28, y: n.y + 28, w: n.w, h: n.h,
+      text: n.text, name: n.name, mediaId: n.mediaId,
+    });
+    select(copy);
+    scheduleSave();
+  }
+
+  /* ============================ добавление ============================ */
+
+  function addText(point, text = '') {
+    const node = createNode({
+      type: 'text',
+      x: point.x, y: point.y,
+      w: 280, h: 132,
+      text,
+    });
+    select(node);
+    scheduleSave();
+    if (!text) setTimeout(() => editText(node), 30);
+    return node;
+  }
+
+  async function addMediaFile(file, point, index = 0) {
+    const isVideo = file.type.startsWith('video');
+    const isImage = file.type.startsWith('image');
+    if (!isVideo && !isImage) return null;
+
+    const mediaId = uid();
+    const url = URL.createObjectURL(file);
+    mediaURLs.set(mediaId, url);
+
+    const size = await measure(url, isVideo);
+    const maxW = 420;
+    const scale = Math.min(1, maxW / size.w, 360 / size.h);
+    const w = Math.round(size.w * scale);
+    const h = Math.round(size.h * scale);
+
+    const node = createNode({
+      type: isVideo ? 'video' : 'image',
+      x: point.x + index * 34,
+      y: point.y + index * 34,
+      w, h,
+      name: file.name,
+      mediaId,
+    });
+    select(node);
+
+    // файл кладём в хранилище фоном: блок появляется сразу, не ждёт записи
+    putMedia(mediaId, file).then(() => scheduleSave()).catch(() => scheduleSave());
+    return node;
+  }
+
+  function measure(url, isVideo) {
+    return new Promise(resolve => {
+      if (isVideo) {
+        const v = document.createElement('video');
+        v.preload = 'metadata';
+        v.onloadedmetadata = () => resolve({ w: v.videoWidth || 320, h: v.videoHeight || 180 });
+        v.onerror = () => resolve({ w: 320, h: 180 });
+        v.src = url;
+      } else {
+        const img = new Image();
+        img.onload = () => resolve({ w: img.naturalWidth || 320, h: img.naturalHeight || 240 });
+        img.onerror = () => resolve({ w: 320, h: 240 });
+        img.src = url;
+      }
+    });
+  }
+
+  async function addFiles(files, point) {
+    const list = Array.from(files).filter(f =>
+      f.type.startsWith('image') || f.type.startsWith('video'));
+    if (!list.length) { flash('только фото и видео'); return; }
+    const p = point || centerOfView();
+    for (let i = 0; i < list.length; i++) await addMediaFile(list[i], p, i);
+    flash(list.length > 1 ? `добавлено: ${list.length}` : 'добавлено');
+  }
+
+  /* ============================== режим ============================== */
+
+  function setMode(mode) {
+    state.mode = mode;
+    document.querySelectorAll('[data-mode]').forEach(b =>
+      b.classList.toggle('is-on', b.dataset.mode === mode));
+    if (mode === 'select') {
+      state.linkFrom = null;
+      flash('');
+    } else {
+      flash('выберите первый блок');
+    }
+  }
+
+  function pickForLink(node) {
+    if (!state.linkFrom) {
+      state.linkFrom = node;
+      select(node);
+      flash('теперь второй блок');
+      return;
+    }
+    if (state.linkFrom.id === node.id) { state.linkFrom = null; flash(''); return; }
+    connect(state.linkFrom, node);
+    state.linkFrom = null;
+    setMode('select');
+  }
+
+  /* ============================== события ============================ */
+
+  viewport.addEventListener('pointerdown', e => {
+    if (e.button === 1 || e.button === 2) return;
+    if (e.target.closest('.node') || e.target.closest('.edge-hit')) return;
+    if (e.target.closest('.empty') || e.target.closest('.drop')) {
+      // клики по пустому состоянию не должны начинать панораму
+      if (e.target.closest('button')) return;
+    }
+    deselect();
+    if (state.mode === 'link') { state.linkFrom = null; setMode('select'); }
+    startPan(e);
+  });
+
+  viewport.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      zoomAt(e.clientX, e.clientY, e.deltaY > 0 ? 0.94 : 1.06);
+    } else {
+      state.cam.x -= e.deltaX;
+      state.cam.y -= e.deltaY;
+      applyCam();
+    }
+  }, { passive: false });
+
+  // пинч двумя пальцами
+  const touches = new Map();
+  viewport.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch') touches.set(e.pointerId, e);
+  });
+  viewport.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'touch' || !touches.has(e.pointerId)) return;
+    touches.set(e.pointerId, e);
+    if (touches.size === 2) {
+      const [a, b] = [...touches.values()];
+      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      if (touches._prev) {
+        const factor = dist / touches._prev;
+        if (Math.abs(factor - 1) > 0.004) {
+          zoomAt((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2, factor);
+        }
+      }
+      touches._prev = dist;
+    }
+  });
+  ['pointerup', 'pointercancel'].forEach(ev =>
+    viewport.addEventListener(ev, e => {
+      touches.delete(e.pointerId);
+      if (touches.size < 2) touches._prev = 0;
+    }));
+
+  window.addEventListener('keydown', e => {
+    const editing = document.activeElement && document.activeElement.isContentEditable;
+    if (editing) return;
+
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      removeSelected();
+      return;
+    }
+    if (e.key === 'Escape') {
+      deselect();
+      setMode('select');
+      return;
+    }
+    if (e.key === ' ' && !gesture) {
+      e.preventDefault();
+      viewport.style.cursor = 'grabbing';
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      duplicateSelected();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === '0') {
+      e.preventDefault();
+      fitAll();
+      return;
+    }
+    if (e.key.toLowerCase() === 't') { addText(centerOfView()); }
+    if (e.key.toLowerCase() === 'l') { setMode(state.mode === 'link' ? 'select' : 'link'); }
+  });
+
+  window.addEventListener('keyup', e => {
+    if (e.key === ' ') viewport.style.cursor = '';
+  });
+
+  // пробел + тянуть
+  let spaceDown = false;
+  window.addEventListener('keydown', e => { if (e.key === ' ') spaceDown = true; });
+  window.addEventListener('keyup', e => { if (e.key === ' ') spaceDown = false; });
+  viewport.addEventListener('pointerdown', e => {
+    if (spaceDown && !e.target.closest('.node')) {
+      e.preventDefault();
+      startPan(e);
+    }
+  });
+
+  // масштаб кнопками
+  document.getElementById('zoomIn').onclick = () =>
+    zoomAt(window.innerWidth / 2, window.innerHeight / 2, 1.15);
+  document.getElementById('zoomOut').onclick = () =>
+    zoomAt(window.innerWidth / 2, window.innerHeight / 2, 1 / 1.15);
+  zoomLabel.onclick = () => {
+    state.cam.z = 1;
+    applyCam();
+    scheduleSave();
+  };
+  document.getElementById('fit').onclick = fitAll;
+
+  // инструменты
+  document.querySelectorAll('[data-add]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const kind = btn.dataset.add;
+      const point = centerOfView();
+      if (kind === 'text') addText({ x: point.x - 140, y: point.y - 66 });
+      if (kind === 'image' || kind === 'video') {
+        fileInput.accept = kind === 'image' ? 'image/*' : 'video/*';
+        fileInput.dataset.kind = kind;
+        fileInput.click();
+      }
+    });
+  });
+
+  fileInput.addEventListener('change', async () => {
+    if (!fileInput.files.length) return;
+    await addFiles(fileInput.files, centerOfView());
+    fileInput.value = '';
+  });
+
+  document.querySelectorAll('[data-mode]').forEach(btn => {
+    btn.addEventListener('click', () => setMode(state.mode === btn.dataset.mode ? 'select' : btn.dataset.mode));
+  });
+
+  // перетаскивание файлов
+  let dragDepth = 0;
+  window.addEventListener('dragenter', e => {
+    if (![...(e.dataTransfer?.types || [])].includes('Files')) return;
+    dragDepth++;
+    dropEl.classList.add('is-on');
+  });
+  window.addEventListener('dragleave', () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) dropEl.classList.remove('is-on');
+  });
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', async e => {
+    e.preventDefault();
+    dragDepth = 0;
+    dropEl.classList.remove('is-on');
+    if (e.dataTransfer.files.length) {
+      await addFiles(e.dataTransfer.files, toWorld(e.clientX, e.clientY));
+    }
+  });
+
+  // вставка из буфера
+  window.addEventListener('paste', async e => {
+    const editing = document.activeElement && document.activeElement.isContentEditable;
+    if (editing) return;
+    const items = [...(e.clipboardData?.items || [])];
+    const files = items.map(i => i.getAsFile()).filter(Boolean);
+    if (files.length) {
+      e.preventDefault();
+      await addFiles(files, centerOfView());
+      return;
+    }
+    const text = e.clipboardData?.getData('text/plain');
+    if (text && text.trim()) {
+      e.preventDefault();
+      const p = centerOfView();
+      addText({ x: p.x - 140, y: p.y - 60 }, text.trim().slice(0, 2000));
+    }
+  });
+
+  window.addEventListener('resize', applyCam);
+
+  /* ============================== загрузка =========================== */
+
+  async function boot() {
+    applyCam();
+    try {
+      db = await openDB();
+      const saved = await idb('state', 'readonly', s => s.get('board'));
+      if (saved && saved.nodes && saved.nodes.length) {
+        for (const raw of saved.nodes) {
+          if (raw.mediaId && !mediaURLs.has(raw.mediaId)) {
+            const blob = await getMedia(raw.mediaId);
+            if (blob) mediaURLs.set(raw.mediaId, URL.createObjectURL(blob));
+          }
+          createNode(raw);
+        }
+        state.edges = (saved.edges || []).filter(e => nodeById(e.from) && nodeById(e.to));
+        if (saved.cam) state.cam = saved.cam;
+        applyCam();
+        renderEdges();
+        updateEmpty();
+      }
+    } catch (err) {
+      persistOK = false;
+      noteNoStorage();
+    }
+  }
+
+  /* отладка/тесты */
+  window.__space = {
+    state, addText, addFiles, connect, fitAll, select, serialize,
+    addImageURL(url, point) {
+      return fetch(url).then(r => r.blob()).then(b => {
+        const f = new File([b], 'image.png', { type: b.type || 'image/png' });
+        return addMediaFile(f, point || centerOfView());
+      });
+    },
+  };
+
+  boot();
+})();
