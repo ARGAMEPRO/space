@@ -11,8 +11,11 @@
     cam: { x: 0, y: 0, z: 1 },
     sel: null,        // выбранный блок
     selEdge: null,    // выбранная связь
-    mode: 'select',   // select | link
+    mode: 'select',   // select | link | draw
     linkFrom: null,   // от какого блока тянем связь
+    draws: [],        // рисунки: линии, пунктиры, стрелки
+    selDraw: null,    // выбранный рисунок
+    drawStyle: { mode: 'line', color: '#e5484d', width: 3 },
   };
 
   const mediaURLs = new Map();  // mediaId -> blob url
@@ -35,6 +38,12 @@
   const zoomLabel = document.getElementById('zoomLabel');
   const bgGrid = document.getElementById('bgGrid');
   const fileInput = document.getElementById('file');
+  const drawGroup = document.getElementById('drawGroup');
+  const drawPanel = document.getElementById('drawPanel');
+  const themeBtn = document.getElementById('theme');
+  const widthRange = document.getElementById('widthRange');
+  const widthValue = document.getElementById('widthValue');
+  const colorInput = document.getElementById('colorInput');
 
   const MIN_W = 90;
   const MIN_H = 70;
@@ -119,6 +128,10 @@
         text: n.text || '', name: n.name || '', mediaId: n.mediaId || null,
       })),
       edges: state.edges.map(e => ({ id: e.id, from: e.from, to: e.to })),
+      draws: state.draws.map(d => ({
+        id: d.id, mode: d.mode, color: d.color, width: d.width,
+        points: d.points.map(p => ({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10 })),
+      })),
     };
   }
 
@@ -197,6 +210,14 @@
       minY = Math.min(minY, n.y);
       maxX = Math.max(maxX, n.x + n.w);
       maxY = Math.max(maxY, n.y + n.h);
+    }
+    for (const d of state.draws) {
+      for (const p of d.points) {
+        minX = Math.min(minX, p.x);
+        minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x);
+        maxY = Math.max(maxY, p.y);
+      }
     }
     const padX = Math.min(120, window.innerWidth * 0.1);
     const padY = Math.min(140, window.innerHeight * 0.16);
@@ -319,7 +340,7 @@
   }
 
   function updateEmpty() {
-    emptyEl.classList.toggle('is-hidden', state.nodes.length > 0);
+    emptyEl.classList.toggle('is-hidden', state.nodes.length > 0 || state.draws.length > 0);
   }
 
   function bindNode(node) {
@@ -351,6 +372,7 @@
     });
 
     el.addEventListener('dblclick', e => {
+      if (state.mode === 'draw') return;
       if (node.type !== 'text') return;
       if (e.target.closest('.handle,.port')) return;
       e.stopPropagation();
@@ -370,6 +392,8 @@
   function deselect() {
     state.sel = null;
     state.selEdge = null;
+    state.selDraw = null;
+    renderDraws();
     for (const el of nodeEls.values()) el.classList.remove('is-sel');
     renderEdges();
   }
@@ -513,6 +537,20 @@
       return;
     }
 
+    if (gesture.type === 'draw') {
+      const st = gesture.stroke;
+      const p = toWorld(e.clientX, e.clientY);
+      if (st.mode === 'arrow') {
+        st.points = [st.points[0], p];
+      } else {
+        const last = st.points[st.points.length - 1];
+        if (Math.hypot(p.x - last.x, p.y - last.y) * state.cam.z < 1.6) return;
+        st.points.push(p);
+      }
+      scheduleDraws();
+      return;
+    }
+
     if (gesture.type === 'link') {
       updateGhost(e.clientX, e.clientY);
       const over = document.elementFromPoint(e.clientX, e.clientY);
@@ -537,6 +575,24 @@
       if (gesture.to) connect(gesture.from, gesture.to);
       state.linkFrom = null;
       if (state.mode === 'link') setMode('select');
+    }
+
+    if (gesture.type === 'draw') {
+      const st = gesture.stroke;
+      if (st.mode === 'arrow') {
+        const a = st.points[0], b = st.points[st.points.length - 1];
+        if (Math.hypot(a.x - b.x, a.y - b.y) < 3) {
+          state.draws = state.draws.filter(d => d.id !== st.id);
+          state.selDraw = null;
+        } else {
+          pushHistory({ type: 'add', stroke: st });
+        }
+      } else {
+        pushHistory({ type: 'add', stroke: st });
+      }
+      renderDraws();
+      updateEmpty();
+      scheduleSave();
     }
 
     if (gesture.type === 'drag' && gesture.moved) scheduleSave();
@@ -629,7 +685,6 @@
       line.setAttribute('d', d);
       line.setAttribute('class', 'edge' + (state.selEdge === edge.id ? ' is-sel' : ''));
 
-      wrap.appendChild(hit);
       wrap.appendChild(line);
       edgeLayer.appendChild(wrap);
     }
@@ -646,6 +701,16 @@
   /* ============================ удаление ============================= */
 
   function removeSelected() {
+    if (state.selDraw) {
+      const i = state.draws.findIndex(d => d.id === state.selDraw);
+      const st = state.draws[i];
+      if (st) pushHistory({ type: 'delete', stroke: st, index: i });
+      state.draws = state.draws.filter(d => d.id !== state.selDraw);
+      state.selDraw = null;
+      renderDraws();
+      scheduleSave();
+      return;
+    }
     if (state.selEdge) {
       state.edges = state.edges.filter(e => e.id !== state.selEdge);
       state.selEdge = null;
@@ -747,15 +812,184 @@
     flash(list.length > 1 ? `добавлено: ${list.length}` : 'добавлено');
   }
 
+
+  /* ============================= рисунки ============================= */
+
+  let rafDraws = null;
+  const drawHistory = [];
+
+  function pushHistory(action) {
+    drawHistory.push(action);
+    if (drawHistory.length > 60) drawHistory.shift();
+  }
+
+  function undoDraw() {
+    const a = drawHistory.pop();
+    if (!a) return false;
+    if (a.type === 'add') {
+      state.draws = state.draws.filter(d => d.id !== a.stroke.id);
+    } else {
+      const i = Math.min(a.index, state.draws.length);
+      state.draws.splice(i, 0, a.stroke);
+    }
+    state.selDraw = null;
+    renderDraws();
+    updateEmpty();
+    scheduleSave();
+    return true;
+  }
+
+  function scheduleDraws() {
+    if (rafDraws) return;
+    rafDraws = requestAnimationFrame(() => {
+      rafDraws = null;
+      renderDraws();
+    });
+  }
+
+  function strokePath(points) {
+    if (!points.length) return '';
+    if (points.length === 1) {
+      const p = points[0];
+      return `M${p.x},${p.y} l0.01,0`;
+    }
+    let d = `M${points[0].x},${points[0].y}`;
+    for (let i = 1; i < points.length - 1; i++) {
+      const mx = (points[i].x + points[i + 1].x) / 2;
+      const my = (points[i].y + points[i + 1].y) / 2;
+      d += ` Q${points[i].x},${points[i].y} ${mx},${my}`;
+    }
+    const last = points[points.length - 1];
+    d += ` L${last.x},${last.y}`;
+    return d;
+  }
+
+  function arrowHead(a, b, size) {
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    const p = (r, w) => `${b.x - size * r * Math.cos(ang + w)},${b.y - size * r * Math.sin(ang + w)}`;
+    return `M${b.x},${b.y} L${p(1, .42)} L${p(.62, 0)} L${p(1, -.42)} Z`;
+  }
+
+  function renderDraws() {
+    if (!drawGroup) return;
+    const NS = 'http://www.w3.org/2000/svg';
+    drawGroup.innerHTML = '';
+
+    for (const st of state.draws) {
+      const pts = st.points;
+      if (!pts.length) continue;
+
+      const wrap = document.createElementNS(NS, 'g');
+      wrap.setAttribute('class', 'stroke-wrap');
+
+      let d;
+      if (st.mode === 'arrow') {
+        const a = pts[0], b = pts[pts.length - 1];
+        if (a.x === b.x && a.y === b.y) continue;
+        d = `M${a.x},${a.y} L${b.x},${b.y}`;
+      } else {
+        d = strokePath(pts);
+      }
+
+      const line = document.createElementNS(NS, 'path');
+      line.setAttribute('d', d);
+      line.setAttribute('class', 'stroke' + (state.selDraw === st.id ? ' is-sel' : ''));
+      line.setAttribute('stroke', st.color);
+      line.setAttribute('stroke-width', st.width);
+      line.setAttribute('stroke-linecap', 'round');
+      line.setAttribute('stroke-linejoin', 'round');
+      line.setAttribute('fill', 'none');
+      if (st.mode === 'dash') {
+        line.setAttribute('stroke-dasharray', `${Math.max(6, st.width * 2.6)} ${Math.max(5, st.width * 2.2)}`);
+      }
+      wrap.appendChild(line);
+
+      if (st.mode === 'arrow') {
+        const head = document.createElementNS(NS, 'path');
+        const size = Math.max(11, st.width * 4.4);
+        head.setAttribute('d', arrowHead(pts[0], pts[pts.length - 1], size));
+        head.setAttribute('fill', st.color);
+        head.setAttribute('class', 'stroke');
+        wrap.appendChild(head);
+      }
+
+      drawGroup.appendChild(wrap);
+    }
+  }
+
+  function selectStroke(st) {
+    state.sel = null;
+    state.selEdge = null;
+    state.selDraw = st.id;
+    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    renderEdges();
+    renderDraws();
+  }
+
+  // ближайший рисунок под курсором (в мировых координатах)
+  function strokeAt(p) {
+    const tolBase = 8 / state.cam.z;
+    for (let i = state.draws.length - 1; i >= 0; i--) {
+      const st = state.draws[i];
+      const tol = st.width / 2 + tolBase;
+      const pts = st.points;
+      if (pts.length === 1) {
+        if (Math.hypot(p.x - pts[0].x, p.y - pts[0].y) <= tol + 2) return st;
+        continue;
+      }
+      for (let k = 0; k < pts.length - 1; k++) {
+        if (distToSegment(p, pts[k], pts[k + 1]) <= tol) return st;
+      }
+    }
+    return null;
+  }
+
+  function distToSegment(p, a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = dx * dx + dy * dy;
+    let t = len ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / len : 0;
+    t = clamp(t, 0, 1);
+    return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
+  }
+
+  function startStroke(e) {
+    const p = toWorld(e.clientX, e.clientY);
+    const st = {
+      id: uid(),
+      mode: state.drawStyle.mode,
+      color: state.drawStyle.color,
+      width: state.drawStyle.width,
+      points: [p],
+    };
+    state.draws.push(st);
+    state.sel = null;
+    state.selEdge = null;
+    state.selDraw = st.id;
+    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    renderEdges();
+    renderDraws();
+
+    gesture = { type: 'draw', stroke: st };
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
   /* ============================== режим ============================== */
 
   function setMode(mode) {
     state.mode = mode;
     document.querySelectorAll('[data-mode]').forEach(b =>
       b.classList.toggle('is-on', b.dataset.mode === mode));
+
+    if (drawPanel) drawPanel.hidden = mode !== 'draw';
+    viewport.classList.toggle('is-drawing', mode === 'draw');
+
     if (mode === 'select') {
       state.linkFrom = null;
       flash('');
+    } else if (mode === 'draw') {
+      state.linkFrom = null;
+      flash('рисуйте: линия, пунктир или стрелка');
     } else {
       flash('выберите первый блок');
     }
@@ -776,12 +1010,26 @@
 
   /* ============================== события ============================ */
 
+  // в режиме рисования перехватываем нажатие раньше блоков
+  viewport.addEventListener('pointerdown', e => {
+    if (state.mode !== 'draw' || e.button !== 0) return;
+    if (e.target.closest('.drawer')) return;
+    if (e.target.closest('.empty button') || e.target.closest('.bar')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    startStroke(e);
+  }, true);
+
   viewport.addEventListener('pointerdown', e => {
     if (e.button === 1 || e.button === 2) return;
     if (e.target.closest('.node') || e.target.closest('.edge-hit')) return;
     if (e.target.closest('.empty') || e.target.closest('.drop')) {
       // клики по пустому состоянию не должны начинать панораму
       if (e.target.closest('button')) return;
+    }
+    if (state.mode === 'select' && e.button === 0) {
+      const hit = strokeAt(toWorld(e.clientX, e.clientY));
+      if (hit) { selectStroke(hit); return; }
     }
     deselect();
     if (state.mode === 'link') { state.linkFrom = null; setMode('select'); }
@@ -854,8 +1102,14 @@
       fitAll();
       return;
     }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (undoDraw()) flash('отменено');
+      return;
+    }
     if (e.key.toLowerCase() === 't') { addText(centerOfView()); }
     if (e.key.toLowerCase() === 'l') { setMode(state.mode === 'link' ? 'select' : 'link'); }
+    if (e.key.toLowerCase() === 'p') { setMode(state.mode === 'draw' ? 'select' : 'draw'); }
   });
 
   window.addEventListener('keyup', e => {
@@ -921,6 +1175,73 @@
     btn.addEventListener('click', () => setMode(state.mode === btn.dataset.mode ? 'select' : btn.dataset.mode));
   });
 
+  /* ---------- панель рисования ---------- */
+  function syncDrawPanel() {
+    document.querySelectorAll('#styleSeg [data-style]').forEach(b =>
+      b.classList.toggle('is-on', b.dataset.style === state.drawStyle.mode));
+    document.querySelectorAll('#swatches .swatch').forEach(b =>
+      b.classList.toggle('is-on', b.dataset.color.toLowerCase() === state.drawStyle.color.toLowerCase()));
+    if (widthRange) widthRange.value = state.drawStyle.width;
+    if (widthValue) widthValue.textContent = state.drawStyle.width;
+    if (colorInput) colorInput.value = state.drawStyle.color;
+  }
+
+  document.querySelectorAll('#styleSeg [data-style]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.drawStyle.mode = btn.dataset.style;
+      syncDrawPanel();
+      setMode('draw');
+      flash(btn.dataset.style === 'arrow' ? 'стрелка' : btn.dataset.style === 'dash' ? 'пунктир' : 'линия');
+    });
+  });
+
+  document.querySelectorAll('#swatches .swatch').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.drawStyle.color = btn.dataset.color;
+      syncDrawPanel();
+      setMode('draw');
+    });
+  });
+
+  if (colorInput) {
+    colorInput.addEventListener('input', () => {
+      state.drawStyle.color = colorInput.value;
+      document.querySelectorAll('#swatches .swatch').forEach(b => b.classList.remove('is-on'));
+      setMode('draw');
+    });
+  }
+
+  if (widthRange) {
+    widthRange.addEventListener('input', () => {
+      state.drawStyle.width = Number(widthRange.value);
+      if (widthValue) widthValue.textContent = widthRange.value;
+    });
+  }
+
+  /* ---------- тема ---------- */
+  function applyTheme(theme) {
+    const t = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem('space-theme', t); } catch (err) {}
+    if (themeBtn) {
+      themeBtn.setAttribute('aria-pressed', String(t === 'light'));
+      themeBtn.title = t === 'light' ? 'Тёмная тема' : 'Светлая тема';
+    }
+    const meta = document.getElementById('metaTheme');
+    if (meta) meta.setAttribute('content', t === 'light' ? '#f4f3ef' : '#07070a');
+    // по умолчанию белый цвет линий на тёмном и чёрный на светлом
+    if (state.drawStyle.color === '#f3f4f7' || state.drawStyle.color === '#15161a') {
+      state.drawStyle.color = t === 'light' ? '#15161a' : '#f3f4f7';
+    }
+    syncDrawPanel();
+  }
+
+  applyTheme(document.documentElement.dataset.theme || 'dark');
+  if (themeBtn) themeBtn.addEventListener('click', () =>
+    applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'));
+
+  syncDrawPanel();
+
   // перетаскивание файлов
   let dragDepth = 0;
   window.addEventListener('dragenter', e => {
@@ -967,6 +1288,8 @@
 
   function finishLoad(doc) {
     state.edges = (doc.edges || []).filter(e => nodeById(e.from) && nodeById(e.to));
+    state.draws = (doc.draws || []).filter(d => d && Array.isArray(d.points) && d.points.length);
+    renderDraws();
     if (doc.cam) state.cam = doc.cam;
     applyCam();
     renderEdges();
@@ -998,8 +1321,8 @@
     try {
       db = await openDB();
       const saved = await idb('state', 'readonly', s => s.get('board'));
-      if (saved && saved.nodes && saved.nodes.length) {
-        for (const raw of saved.nodes) {
+      if (saved && (saved.nodes?.length || saved.draws?.length || saved.cam)) {
+        for (const raw of (saved.nodes || [])) {
           if (raw.mediaId && !mediaURLs.has(raw.mediaId)) {
             const blob = await getMedia(raw.mediaId);
             if (blob) mediaURLs.set(raw.mediaId, URL.createObjectURL(blob));
