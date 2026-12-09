@@ -429,6 +429,21 @@ a{color:inherit;text-decoration:none}
 .node:hover .port,.node.is-sel .port{opacity:1}
 .port:hover{background:var(--on-accent-bg);border-color:var(--tx);transform:translateY(-50%) scale(1.2)}
 
+/* в режиме рисования блоки не показывают подписи и кнопки */
+#viewport.is-drawing .node{cursor:crosshair}
+#viewport.is-drawing .node-caption,
+#viewport.is-drawing .node-play,
+#viewport.is-drawing .node:hover .node-caption,
+#viewport.is-drawing .node:hover .node-play,
+#viewport.is-drawing .node.is-sel .node-caption,
+#viewport.is-drawing .node.is-sel .node-play{opacity:0;pointer-events:none}
+#viewport.is-drawing .node .port,
+#viewport.is-drawing .node:hover .port,
+#viewport.is-drawing .node.is-sel .port{opacity:0;pointer-events:none}
+#viewport.is-drawing .node .handle,
+#viewport.is-drawing .node.is-sel .handle{opacity:0;pointer-events:none}
+#viewport.is-drawing .node.is-sel{border-color:transparent;box-shadow:none}
+
 /* ---------- пустое состояние ---------- */
 .empty{
   position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
