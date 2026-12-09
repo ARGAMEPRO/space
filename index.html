@@ -89,6 +89,15 @@
       <button type="button" data-style="arrow" title="Стрелка">
         <svg viewBox="0 0 30 14" aria-hidden="true"><path d="M2 11 24 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/><path d="M22 1.6 28.5 3 24.6 8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
       </button>
+      <button type="button" data-style="erase" title="Ластик (E)">
+        <svg viewBox="0 0 30 14" aria-hidden="true">
+          <g transform="rotate(-40 15 7)">
+            <rect x="9.8" y="2.4" width="10.4" height="9.2" rx="2" fill="currentColor" fill-opacity=".2" stroke="currentColor" stroke-width="1.7"/>
+            <path d="M14.6 2.4v9.2" stroke="currentColor" stroke-width="1.7"/>
+          </g>
+          <path d="M19.4 12.7h8.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+      </button>
     </div>
   </div>
 
@@ -116,7 +125,7 @@
     </div>
   </div>
 
-  <span class="drawer-hint">тяните по холсту · delete — удалить</span>
+  <span class="drawer-hint">тяните по холсту · ⌘Z — отменить</span>
 </div>
 
 <main id="viewport" tabindex="-1">
@@ -169,6 +178,7 @@
   <b id="status"></b>
 </footer>
 
+<div class="brush-ring" id="brushRing" hidden aria-hidden="true"></div>
 <input type="file" id="file" accept="image/*,video/*" multiple hidden>
 
 <script src="js/config.js"></script>

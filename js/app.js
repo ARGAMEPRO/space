@@ -44,6 +44,7 @@
   const widthRange = document.getElementById('widthRange');
   const widthValue = document.getElementById('widthValue');
   const colorInput = document.getElementById('colorInput');
+  const brushRing = document.getElementById('brushRing');
 
   const MIN_W = 90;
   const MIN_H = 70;
@@ -176,6 +177,7 @@
     bgGrid.style.backgroundSize = `${32 * z}px ${32 * z}px`;
     bgGrid.style.backgroundPosition = `${state.cam.x}px ${state.cam.y}px`;
     zoomLabel.textContent = Math.round(z * 100) + '%';
+    if (typeof syncBrushRingSize === 'function') syncBrushRingSize();
   }
 
   function toWorld(clientX, clientY) {
@@ -539,6 +541,15 @@
       return;
     }
 
+    if (gesture.type === 'erase') {
+      const p = toWorld(e.clientX, e.clientY);
+      const d = Math.hypot(p.x - gesture.last.x, p.y - gesture.last.y) * state.cam.z;
+      if (d < 2) return;
+      gesture.last = p;
+      if (eraseAt(p)) gesture.did = true;
+      return;
+    }
+
     if (gesture.type === 'draw') {
       const st = gesture.stroke;
       const p = toWorld(e.clientX, e.clientY);
@@ -586,12 +597,15 @@
         if (Math.hypot(a.x - b.x, a.y - b.y) < 3) {
           state.draws = state.draws.filter(d => d.id !== st.id);
           state.selDraw = null;
-        } else {
-          pushHistory({ type: 'add', stroke: st });
         }
-      } else {
-        pushHistory({ type: 'add', stroke: st });
       }
+      renderDraws();
+      updateEmpty();
+      scheduleSave();
+    }
+
+    if (gesture.type === 'erase') {
+      if (!gesture.did) drawHistory.pop();
       renderDraws();
       updateEmpty();
       scheduleSave();
@@ -706,9 +720,7 @@
 
   function removeSelected() {
     if (state.selDraw) {
-      const i = state.draws.findIndex(d => d.id === state.selDraw);
-      const st = state.draws[i];
-      if (st) pushHistory({ type: 'delete', stroke: st, index: i });
+      pushSnapshot();
       state.draws = state.draws.filter(d => d.id !== state.selDraw);
       state.selDraw = null;
       renderDraws();
@@ -822,25 +834,71 @@
   let rafDraws = null;
   const drawHistory = [];
 
-  function pushHistory(action) {
-    drawHistory.push(action);
+  // снимок рисунков перед изменением: так отмена возвращает и стёртые куски
+  function pushSnapshot() {
+    drawHistory.push(JSON.parse(JSON.stringify(state.draws)));
     if (drawHistory.length > 60) drawHistory.shift();
   }
 
   function undoDraw() {
-    const a = drawHistory.pop();
-    if (!a) return false;
-    if (a.type === 'add') {
-      state.draws = state.draws.filter(d => d.id !== a.stroke.id);
-    } else {
-      const i = Math.min(a.index, state.draws.length);
-      state.draws.splice(i, 0, a.stroke);
-    }
+    const before = drawHistory.pop();
+    if (!before) return false;
+    state.draws = before;
     state.selDraw = null;
     renderDraws();
     updateEmpty();
     scheduleSave();
     return true;
+  }
+
+  function eraserRadius() {
+    return 6 + state.drawStyle.width * 1.8;
+  }
+
+  // стирание: свободный штрих режется на куски, стрелка исчезает целиком
+  function eraseAt(p) {
+    const R = eraserRadius();
+    const next = [];
+    let changed = false;
+
+    for (const st of state.draws) {
+      if (st.mode === 'arrow') {
+        const a = st.points[0];
+        const b = st.points[st.points.length - 1];
+        if (distToSegment(p, a, b) <= R + st.width / 2) { changed = true; continue; }
+        next.push(st);
+        continue;
+      }
+
+      const runs = [];
+      let cur = [];
+      let hit = false;
+
+      for (const q of st.points) {
+        if (Math.hypot(q.x - p.x, q.y - p.y) <= R) {
+          hit = true;
+          if (cur.length >= 2) runs.push(cur);
+          cur = [];
+        } else {
+          cur.push(q);
+        }
+      }
+      if (cur.length >= 2) runs.push(cur);
+
+      if (!hit) { next.push(st); continue; }
+      changed = true;
+      for (const run of runs) {
+        next.push({ id: uid(), mode: st.mode, color: st.color, width: st.width, points: run });
+      }
+    }
+
+    if (changed) {
+      state.draws = next;
+      state.selDraw = null;
+      renderDraws();
+      updateEmpty();
+    }
+    return changed;
   }
 
   function scheduleDraws() {
@@ -956,7 +1014,40 @@
     return Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
   }
 
+  // кружок под курсором: показывает толщину кисти или размер ластика
+  function updateBrushRing(e) {
+    if (!brushRing) return;
+    if (state.mode !== 'draw' || e.pointerType === 'touch') {
+      brushRing.hidden = true;
+      return;
+    }
+    const over = e.target.closest && e.target.closest('.bar, .drawer, .hint, .empty');
+    if (over) { brushRing.hidden = true; return; }
+
+    const erase = state.drawStyle.mode === 'erase';
+    const d = erase
+      ? eraserRadius() * 2 * state.cam.z
+      : Math.max(9, state.drawStyle.width * state.cam.z);
+
+    brushRing.hidden = false;
+    brushRing.classList.toggle('is-eraser', erase);
+    brushRing.style.width = d + 'px';
+    brushRing.style.height = d + 'px';
+    brushRing.style.left = e.clientX + 'px';
+    brushRing.style.top = e.clientY + 'px';
+  }
+
+  function startErase(e) {
+    pushSnapshot();
+    const p = toWorld(e.clientX, e.clientY);
+    gesture = { type: 'erase', last: p, did: eraseAt(p) };
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
   function startStroke(e) {
+    if (state.drawStyle.mode === 'erase') { startErase(e); return; }
+    pushSnapshot();
     const p = toWorld(e.clientX, e.clientY);
     const st = {
       id: uid(),
@@ -987,13 +1078,16 @@
 
     if (drawPanel) drawPanel.hidden = mode !== 'draw';
     viewport.classList.toggle('is-drawing', mode === 'draw');
+    if (brushRing && mode !== 'draw') brushRing.hidden = true;
 
     if (mode === 'select') {
       state.linkFrom = null;
       flash('');
     } else if (mode === 'draw') {
       state.linkFrom = null;
-      flash('рисуйте: линия, пунктир или стрелка');
+      flash(state.drawStyle.mode === 'erase'
+        ? 'ластик: тяните по линиям'
+        : 'рисуйте: линия, пунктир или стрелка');
     } else {
       flash('выберите первый блок');
     }
@@ -1015,6 +1109,10 @@
   /* ============================== события ============================ */
 
   // в режиме рисования перехватываем нажатие раньше блоков
+  window.addEventListener('pointermove', updateBrushRing, { passive: true });
+  viewport.addEventListener('pointerleave', () => { if (brushRing) brushRing.hidden = true; });
+  window.addEventListener('blur', () => { if (brushRing) brushRing.hidden = true; });
+
   viewport.addEventListener('pointerdown', e => {
     if (state.mode !== 'draw' || e.button !== 0) return;
     if (e.target.closest('.drawer')) return;
@@ -1114,6 +1212,12 @@
     if (e.key.toLowerCase() === 't') { addText(centerOfView()); }
     if (e.key.toLowerCase() === 'l') { setMode(state.mode === 'link' ? 'select' : 'link'); }
     if (e.key.toLowerCase() === 'p') { setMode(state.mode === 'draw' ? 'select' : 'draw'); }
+    if (e.key.toLowerCase() === 'e') {
+      state.drawStyle.mode = 'erase';
+      syncDrawPanel();
+      setMode('draw');
+      flash('ластик');
+    }
   });
 
   window.addEventListener('keyup', e => {
@@ -1180,6 +1284,17 @@
   });
 
   /* ---------- панель рисования ---------- */
+  function syncBrushRingSize() {
+    if (!brushRing || brushRing.hidden) return;
+    const erase = state.drawStyle.mode === 'erase';
+    const d = erase
+      ? eraserRadius() * 2 * state.cam.z
+      : Math.max(9, state.drawStyle.width * state.cam.z);
+    brushRing.style.width = d + 'px';
+    brushRing.style.height = d + 'px';
+    brushRing.classList.toggle('is-eraser', erase);
+  }
+
   function syncDrawPanel() {
     document.querySelectorAll('#styleSeg [data-style]').forEach(b =>
       b.classList.toggle('is-on', b.dataset.style === state.drawStyle.mode));
@@ -1188,6 +1303,7 @@
     if (widthRange) widthRange.value = state.drawStyle.width;
     if (widthValue) widthValue.textContent = state.drawStyle.width;
     if (colorInput) colorInput.value = state.drawStyle.color;
+    syncBrushRingSize();
   }
 
   document.querySelectorAll('#styleSeg [data-style]').forEach(btn => {
