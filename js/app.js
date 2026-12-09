@@ -384,7 +384,9 @@
 
   function select(node) {
     state.selEdge = null;
+    state.selDraw = null;
     state.sel = node;
+    renderDraws();
     for (const [id, el] of nodeEls) el.classList.toggle('is-sel', !!node && id === node.id);
     renderEdges();
   }
@@ -693,7 +695,9 @@
 
   function selectEdge(edge) {
     state.sel = null;
+    state.selDraw = null;
     state.selEdge = edge.id;
+    renderDraws();
     for (const el of nodeEls.values()) el.classList.remove('is-sel');
     renderEdges();
   }
