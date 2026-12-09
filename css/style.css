@@ -384,6 +384,10 @@ a{color:inherit;text-decoration:none}
   overflow:auto;
 }
 
+/* во время правки рамка одна, без кольца выделения */
+.node:focus-within{border-color:transparent;box-shadow:none}
+.node:focus-within .port{opacity:0}
+
 /* ручки ресайза */
 .handle{
   position:absolute;width:11px;height:11px;
