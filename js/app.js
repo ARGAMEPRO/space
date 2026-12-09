@@ -40,6 +40,7 @@
   const bgGrid = document.getElementById('bgGrid');
   const fileInput = document.getElementById('file');
   const drawGroup = document.getElementById('drawGroup');
+  const drawDefs = document.getElementById('drawDefs');
   const drawPanel = document.getElementById('drawPanel');
   const themeBtn = document.getElementById('theme');
   const widthRange = document.getElementById('widthRange');
@@ -1055,16 +1056,40 @@
     return d;
   }
 
-  function arrowHead(a, b, size) {
-    const ang = Math.atan2(b.y - a.y, b.x - a.x);
-    const p = (r, w) => `${b.x - size * r * Math.cos(ang + w)},${b.y - size * r * Math.sin(ang + w)}`;
-    return `M${b.x},${b.y} L${p(1, .42)} L${p(.62, 0)} L${p(1, -.42)} Z`;
+  // наконечник рисуем маркером: он сам масштабируется по толщине
+  // и всегда сидит точно на конце штриха
+  function makeArrowMarker(st, NS) {
+    if (!drawDefs) return '';
+    const w = Math.max(1, st.width);
+    const headLen = 10 + w * 3;
+    const halfW = 5 + w * 1.2;
+    const id = 'arw-' + st.id;
+
+    const marker = document.createElementNS(NS, 'marker');
+    marker.setAttribute('id', id);
+    marker.setAttribute('viewBox', '0 0 10 10');
+    marker.setAttribute('refX', '10');
+    marker.setAttribute('refY', '5');
+    marker.setAttribute('markerWidth', (headLen / w).toFixed(3));
+    marker.setAttribute('markerHeight', ((halfW * 2) / w).toFixed(3));
+    marker.setAttribute('markerUnits', 'strokeWidth');
+    marker.setAttribute('orient', 'auto');
+    marker.setAttribute('overflow', 'visible');
+
+    const tip = document.createElementNS(NS, 'path');
+    tip.setAttribute('d', 'M0,0 L10,5 L0,10 Z');
+    tip.setAttribute('fill', st.color);
+    marker.appendChild(tip);
+    drawDefs.appendChild(marker);
+
+    return `url(#${id})`;
   }
 
   function renderDraws() {
     if (!drawGroup) return;
     const NS = 'http://www.w3.org/2000/svg';
     drawGroup.innerHTML = '';
+    if (drawDefs) drawDefs.innerHTML = '';
 
     for (const st of state.draws) {
       const pts = st.points;
@@ -1087,7 +1112,7 @@
       line.setAttribute('class', 'stroke' + (state.selDraw === st.id ? ' is-sel' : ''));
       line.setAttribute('stroke', st.color);
       line.setAttribute('stroke-width', st.width);
-      line.setAttribute('stroke-linecap', 'round');
+      line.setAttribute('stroke-linecap', st.mode === 'arrow' ? 'butt' : 'round');
       line.setAttribute('stroke-linejoin', 'round');
       line.setAttribute('fill', 'none');
       if (st.mode === 'dash') {
@@ -1096,12 +1121,8 @@
       wrap.appendChild(line);
 
       if (st.mode === 'arrow') {
-        const head = document.createElementNS(NS, 'path');
-        const size = Math.max(11, st.width * 4.4);
-        head.setAttribute('d', arrowHead(pts[0], pts[pts.length - 1], size));
-        head.setAttribute('fill', st.color);
-        head.setAttribute('class', 'stroke');
-        wrap.appendChild(head);
+        const markerURL = makeArrowMarker(st, NS);
+        if (markerURL) line.setAttribute('marker-end', markerURL);
       }
 
       drawGroup.appendChild(wrap);
@@ -1123,7 +1144,7 @@
     const tolBase = 8 / state.cam.z;
     for (let i = state.draws.length - 1; i >= 0; i--) {
       const st = state.draws[i];
-      const tol = st.width / 2 + tolBase;
+      const tol = (st.mode === 'arrow' ? Math.max(st.width * 1.2, 9) : st.width / 2) + tolBase;
       const pts = st.points;
       if (pts.length === 1) {
         if (Math.hypot(p.x - pts[0].x, p.y - pts[0].y) <= tol + 2) return st;
