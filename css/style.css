@@ -396,7 +396,8 @@ a{color:inherit;text-decoration:none}
 }
 
 /* несколько блоков: ручки ресайза не нужны */
-#nodes.is-multi .handle{display:none}
+#nodes.is-multi .handle,
+#nodes.is-multi .port{opacity:0;pointer-events:none}
 
 /* во время правки рамка одна, без кольца выделения */
 .node:focus-within{border-color:transparent;box-shadow:none}

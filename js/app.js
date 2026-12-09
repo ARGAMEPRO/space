@@ -819,8 +819,8 @@
     state.selIds = [];
     state.selDraw = null;
     state.selEdge = edge.id;
+    applySelection();
     renderDraws();
-    for (const el of nodeEls.values()) el.classList.remove('is-sel');
     renderEdges();
   }
 
@@ -1107,7 +1107,7 @@
     state.selIds = [];
     state.selEdge = null;
     state.selDraw = st.id;
-    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    applySelection();
     renderEdges();
     renderDraws();
   }
@@ -1185,7 +1185,7 @@
     state.selIds = [];
     state.selEdge = null;
     state.selDraw = st.id;
-    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    applySelection();
     renderEdges();
     renderDraws();
 
