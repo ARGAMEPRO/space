@@ -313,7 +313,7 @@ a{color:inherit;text-decoration:none}
 #drawLayer{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
 .stroke{pointer-events:none}
 .stroke-hit{fill:none;stroke:transparent;stroke-width:16;pointer-events:stroke;cursor:pointer}
-.stroke.is-sel{filter:drop-shadow(0 0 2px rgba(90,150,255,.6))}
+.stroke.is-sel{filter:drop-shadow(0 0 1px rgba(120,170,255,.5))}
 .stroke-hit:hover + .stroke,.stroke-wrap:hover .stroke{opacity:.85}
 
 /* ---------- блоки ---------- */

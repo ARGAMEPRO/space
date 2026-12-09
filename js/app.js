@@ -651,15 +651,20 @@
     }
 
     if (gesture.type === 'draw') {
+      if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
       const st = gesture.stroke;
       const p = toWorld(e.clientX, e.clientY);
-      if (st.mode === 'arrow') {
+
+      if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
+
+      if (st.mode === 'arrow' || st.straight) {
         st.points = [st.points[0], p];
       } else {
         const last = st.points[st.points.length - 1];
         if (Math.hypot(p.x - last.x, p.y - last.y) * state.cam.z < 1.6) return;
         st.points.push(p);
       }
+      armStraighten(st);
       scheduleDraws();
       return;
     }
@@ -691,6 +696,7 @@
     }
 
     if (gesture.type === 'draw') {
+      if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
       const st = gesture.stroke;
       if (st.mode === 'arrow') {
         const a = st.points[0], b = st.points[st.points.length - 1];
@@ -1186,12 +1192,35 @@
     state.selEdge = null;
     state.selDraw = st.id;
     applySelection();
+    updateEmpty();
     renderEdges();
     renderDraws();
 
     gesture = { type: 'draw', stroke: st };
+    armStraighten(st);
     window.addEventListener('pointermove', onGestureMove);
     window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  // если задержать кнопку на месте, штрих выпрямляется
+  function armStraighten(st) {
+    if (!gesture || gesture.type !== 'draw') return;
+    if (gesture.snapTimer) clearTimeout(gesture.snapTimer);
+    gesture.snapTimer = setTimeout(() => {
+      if (!gesture || gesture.type !== 'draw' || gesture.stroke !== st) return;
+      gesture.snapTimer = null;
+      if (st.mode === 'arrow' || st.straight) return;
+
+      const a = st.points[0];
+      const b = st.points[st.points.length - 1];
+      if (!a || !b) return;
+      if (Math.hypot(b.x - a.x, b.y - a.y) * state.cam.z < 14) return;
+
+      st.points = [{ x: a.x, y: a.y }, { x: b.x, y: b.y }];
+      st.straight = true;
+      renderDraws();
+      flash('прямая');
+    }, 550);
   }
 
   /* =========================== рамка выделения ======================= */
