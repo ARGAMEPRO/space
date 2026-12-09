@@ -543,10 +543,24 @@
 
     if (gesture.type === 'erase') {
       const p = toWorld(e.clientX, e.clientY);
-      const d = Math.hypot(p.x - gesture.last.x, p.y - gesture.last.y) * state.cam.z;
-      if (d < 2) return;
+      const dx = p.x - gesture.last.x;
+      const dy = p.y - gesture.last.y;
+      const d = Math.hypot(dx, dy);
+      if (d * state.cam.z < 1) return;
+
+      // проходим путь с шагом в полрадиуса, иначе быстрый мазок проскакивает линию
+      const steps = Math.max(1, Math.ceil(d / (eraserRadius() * 0.5)));
+      let changed = false;
+      for (let i = 1; i <= steps; i++) {
+        if (eraseAt({ x: gesture.last.x + (dx * i) / steps, y: gesture.last.y + (dy * i) / steps }, true)) changed = true;
+      }
       gesture.last = p;
-      if (eraseAt(p)) gesture.did = true;
+
+      if (changed) {
+        gesture.did = true;
+        renderDraws();
+        updateEmpty();
+      }
       return;
     }
 
@@ -856,7 +870,7 @@
   }
 
   // стирание: свободный штрих режется на куски, стрелка исчезает целиком
-  function eraseAt(p) {
+  function eraseAt(p, silent) {
     const R = eraserRadius();
     const next = [];
     let changed = false;
@@ -895,8 +909,10 @@
     if (changed) {
       state.draws = next;
       state.selDraw = null;
-      renderDraws();
-      updateEmpty();
+      if (!silent) {
+        renderDraws();
+        updateEmpty();
+      }
     }
     return changed;
   }
@@ -1300,9 +1316,16 @@
       b.classList.toggle('is-on', b.dataset.style === state.drawStyle.mode));
     document.querySelectorAll('#swatches .swatch').forEach(b =>
       b.classList.toggle('is-on', b.dataset.color.toLowerCase() === state.drawStyle.color.toLowerCase()));
+    const wl = document.getElementById('widthLabel');
+    if (wl) wl.textContent = state.drawStyle.mode === 'erase' ? 'размер' : 'толщина';
     if (widthRange) widthRange.value = state.drawStyle.width;
     if (widthValue) widthValue.textContent = state.drawStyle.width;
-    if (colorInput) colorInput.value = state.drawStyle.color;
+    if (colorInput) {
+      colorInput.value = state.drawStyle.color;
+      colorInput.disabled = state.drawStyle.mode === 'erase';
+      const sw = colorInput.closest('.swatch-custom');
+      if (sw) sw.style.opacity = state.drawStyle.mode === 'erase' ? '.45' : '1';
+    }
     syncBrushRingSize();
   }
 
