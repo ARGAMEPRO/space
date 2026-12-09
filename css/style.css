@@ -45,6 +45,7 @@
   --capture-bg:rgba(8,8,11,.72);
   --capture-border:rgba(255,255,255,.1);
   --capture-tx:#cfd2db;
+  --marquee-bg:rgba(255,255,255,.06);
 }
 
 /* светлая тема */
@@ -92,6 +93,7 @@
   --capture-bg:rgba(255,255,255,.86);
   --capture-border:rgba(20,22,28,.12);
   --capture-tx:#2b2c33;
+  --marquee-bg:rgba(20,22,28,.05);
 }
 
 *{box-sizing:border-box;margin:0;padding:0}
@@ -298,6 +300,15 @@ a{color:inherit;text-decoration:none}
 .edge-wrap:hover .edge{stroke:var(--edge-hover)}
 .ghost{fill:none;stroke:var(--edge-hover);stroke-width:1.6;stroke-dasharray:5 5;pointer-events:none}
 
+/* ---------- рамка выделения ---------- */
+.marquee{
+  position:absolute;left:0;top:0;z-index:6;pointer-events:none;
+  border:1px solid var(--edge-hover);
+  background:var(--marquee-bg);
+  border-radius:2px;
+}
+.marquee[hidden]{display:none}
+
 /* ---------- рисунки ---------- */
 #drawLayer{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;pointer-events:none}
 .stroke{pointer-events:none}
@@ -383,6 +394,9 @@ a{color:inherit;text-decoration:none}
   box-shadow:0 0 0 4px var(--panel);
   overflow:auto;
 }
+
+/* несколько блоков: ручки ресайза не нужны */
+#nodes.is-multi .handle{display:none}
 
 /* во время правки рамка одна, без кольца выделения */
 .node:focus-within{border-color:transparent;box-shadow:none}

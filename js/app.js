@@ -9,7 +9,8 @@
     nodes: [],
     edges: [],
     cam: { x: 0, y: 0, z: 1 },
-    sel: null,        // выбранный блок
+    sel: null,        // основной выбранный блок
+    selIds: [],       // все выбранные блоки
     selEdge: null,    // выбранная связь
     mode: 'select',   // select | link | draw
     linkFrom: null,   // от какого блока тянем связь
@@ -45,6 +46,7 @@
   const widthValue = document.getElementById('widthValue');
   const colorInput = document.getElementById('colorInput');
   const brushRing = document.getElementById('brushRing');
+  const marqueeBox = document.getElementById('marquee');
 
   const MIN_W = 90;
   const MIN_H = 70;
@@ -381,11 +383,18 @@
         return;
       }
       if (e.target.dataset.handle) {
+        if (state.selIds.length > 1) return;
         startResize(node, e, e.target.dataset.handle);
         return;
       }
 
-      select(node);
+      const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+      if (additive) {
+        select(node, true);
+        return;
+      }
+
+      if (!state.selIds.includes(node.id)) select(node);
       bringToFront(node);
       startDrag(node, e);
     });
@@ -394,21 +403,56 @@
 
   /* ============================ выделение ============================ */
 
-  function select(node) {
+  function applySelection() {
+    const ids = state.selIds;
+    for (const [id, el] of nodeEls) el.classList.toggle('is-sel', ids.includes(id));
+    nodesLayer.classList.toggle('is-multi', ids.length > 1);
+  }
+
+  function selectedNodes() {
+    return state.selIds.map(nodeById).filter(Boolean);
+  }
+
+  function select(node, additive) {
     state.selEdge = null;
     state.selDraw = null;
-    state.sel = node;
     renderDraws();
-    for (const [id, el] of nodeEls) el.classList.toggle('is-sel', !!node && id === node.id);
+
+    if (additive && node) {
+      if (state.selIds.includes(node.id)) {
+        state.selIds = state.selIds.filter(id => id !== node.id);
+        state.sel = state.selIds.length ? nodeById(state.selIds[state.selIds.length - 1]) : null;
+      } else {
+        state.selIds.push(node.id);
+        state.sel = node;
+      }
+    } else {
+      state.selIds = node ? [node.id] : [];
+      state.sel = node || null;
+    }
+
+    applySelection();
     renderEdges();
+  }
+
+  function selectAllNodes() {
+    state.selEdge = null;
+    state.selDraw = null;
+    state.selIds = state.nodes.map(n => n.id);
+    state.sel = state.nodes.length ? state.nodes[state.nodes.length - 1] : null;
+    renderDraws();
+    applySelection();
+    renderEdges();
+    flash(state.selIds.length ? `выбрано: ${state.selIds.length}` : '');
   }
 
   function deselect() {
     state.sel = null;
+    state.selIds = [];
     state.selEdge = null;
     state.selDraw = null;
     renderDraws();
-    for (const el of nodeEls.values()) el.classList.remove('is-sel');
+    applySelection();
     renderEdges();
   }
 
@@ -477,9 +521,13 @@
   /* ============================== жесты ============================== */
 
   function startDrag(node, e) {
+    const items = selectedNodes().map(n => ({ node: n, x: n.x, y: n.y }));
+    if (!items.length) items.push({ node, x: node.x, y: node.y });
+
     gesture = {
       type: 'drag',
       node,
+      items,
       startX: e.clientX,
       startY: e.clientY,
       nx: node.x,
@@ -537,11 +585,18 @@
     if (gesture.type === 'drag') {
       const dx = (e.clientX - gesture.startX) / state.cam.z;
       const dy = (e.clientY - gesture.startY) / state.cam.z;
-      gesture.node.x = gesture.nx + dx;
-      gesture.node.y = gesture.ny + dy;
+      for (const it of gesture.items) {
+        it.node.x = it.x + dx;
+        it.node.y = it.y + dy;
+        paintNode(it.node);
+      }
       gesture.moved = gesture.moved || Math.abs(dx) + Math.abs(dy) > 2;
-      paintNode(gesture.node);
       scheduleEdges();
+      return;
+    }
+
+    if (gesture.type === 'marquee') {
+      drawMarquee(e);
       return;
     }
 
@@ -562,6 +617,13 @@
       if (c.includes('n')) n.y = gesture.ny + (gesture.h - n.h);
       paintNode(n);
       scheduleEdges();
+      return;
+    }
+
+    if (gesture.type === 'marquee') {
+      finishMarquee();
+      gesture = null;
+      renderEdges();
       return;
     }
 
@@ -640,6 +702,13 @@
       renderDraws();
       updateEmpty();
       scheduleSave();
+    }
+
+    if (gesture.type === 'marquee') {
+      finishMarquee();
+      gesture = null;
+      renderEdges();
+      return;
     }
 
     if (gesture.type === 'erase') {
@@ -747,6 +816,7 @@
 
   function selectEdge(edge) {
     state.sel = null;
+    state.selIds = [];
     state.selDraw = null;
     state.selEdge = edge.id;
     renderDraws();
@@ -772,27 +842,40 @@
       scheduleSave();
       return;
     }
-    if (!state.sel) return;
-    const node = state.sel;
-    state.nodes = state.nodes.filter(n => n.id !== node.id);
-    state.edges = state.edges.filter(e => e.from !== node.id && e.to !== node.id);
-    nodeEls.delete(node.id);
-    node.el.remove();
+    const nodes = selectedNodes();
+    if (!nodes.length) return;
+    const ids = new Set(nodes.map(n => n.id));
+    state.nodes = state.nodes.filter(n => !ids.has(n.id));
+    state.edges = state.edges.filter(e => !ids.has(e.from) && !ids.has(e.to));
+    for (const id of ids) {
+      const el = nodeEls.get(id);
+      if (el) el.remove();
+      nodeEls.delete(id);
+    }
     state.sel = null;
+    state.selIds = [];
+    applySelection();
     renderEdges();
     updateEmpty();
     scheduleSave();
+    if (ids.size > 1) flash(`удалено: ${ids.size}`);
   }
 
   function duplicateSelected() {
-    if (!state.sel) return;
-    const n = state.sel;
-    const copy = createNode({
+    const nodes = selectedNodes();
+    if (!nodes.length) return;
+
+    const copies = nodes.map(n => createNode({
       type: n.type, x: n.x + 28, y: n.y + 28, w: n.w, h: n.h,
       text: n.text, name: n.name, mediaId: n.mediaId,
-    });
-    select(copy);
+    }));
+
+    state.selIds = copies.map(n => n.id);
+    state.sel = copies[copies.length - 1];
+    applySelection();
+    renderEdges();
     scheduleSave();
+    if (copies.length > 1) flash(`скопировано: ${copies.length}`);
   }
 
   /* ============================ добавление ============================ */
@@ -1021,6 +1104,7 @@
 
   function selectStroke(st) {
     state.sel = null;
+    state.selIds = [];
     state.selEdge = null;
     state.selDraw = st.id;
     for (const el of nodeEls.values()) el.classList.remove('is-sel');
@@ -1098,6 +1182,7 @@
     };
     state.draws.push(st);
     state.sel = null;
+    state.selIds = [];
     state.selEdge = null;
     state.selDraw = st.id;
     for (const el of nodeEls.values()) el.classList.remove('is-sel');
@@ -1107,6 +1192,61 @@
     gesture = { type: 'draw', stroke: st };
     window.addEventListener('pointermove', onGestureMove);
     window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  /* =========================== рамка выделения ======================= */
+
+  function startMarquee(e) {
+    gesture = {
+      type: 'marquee',
+      sx: e.clientX,
+      sy: e.clientY,
+      additive: e.metaKey || e.ctrlKey,
+      base: (e.metaKey || e.ctrlKey) ? [...state.selIds] : [],
+    };
+    marqueeBox.hidden = false;
+    drawMarquee(e);
+    window.addEventListener('pointermove', onGestureMove);
+    window.addEventListener('pointerup', onGestureUp, { once: true });
+  }
+
+  function drawMarquee(e) {
+    gesture.ex = e.clientX;
+    gesture.ey = e.clientY;
+    const x = Math.min(gesture.sx, e.clientX);
+    const y = Math.min(gesture.sy, e.clientY);
+    const w = Math.abs(e.clientX - gesture.sx);
+    const h = Math.abs(e.clientY - gesture.sy);
+    marqueeBox.style.transform = `translate(${x}px,${y}px)`;
+    marqueeBox.style.width = w + 'px';
+    marqueeBox.style.height = h + 'px';
+  }
+
+  function finishMarquee() {
+    marqueeBox.hidden = true;
+    if (!gesture) return;
+
+    const ex = gesture.ex == null ? gesture.sx : gesture.ex;
+    const ey = gesture.ey == null ? gesture.sy : gesture.ey;
+    if (Math.abs(ex - gesture.sx) < 4 && Math.abs(ey - gesture.sy) < 4) {
+      if (!gesture.additive) deselect();
+      return;
+    }
+    const a = toWorld(Math.min(gesture.sx, ex), Math.min(gesture.sy, ey));
+    const b = toWorld(Math.max(gesture.sx, ex), Math.max(gesture.sy, ey));
+    const hit = state.nodes
+      .filter(n => n.x < b.x && n.x + n.w > a.x && n.y < b.y && n.y + n.h > a.y)
+      .map(n => n.id);
+
+    const ids = gesture.additive ? [...new Set([...gesture.base, ...hit])] : hit;
+    state.selIds = ids;
+    state.sel = ids.length ? nodeById(ids[ids.length - 1]) : null;
+    state.selEdge = null;
+    state.selDraw = null;
+    applySelection();
+    renderEdges();
+    renderDraws();
+    if (ids.length > 1) flash(`выбрано: ${ids.length}`);
   }
 
   /* ============================== режим ============================== */
@@ -1172,6 +1312,7 @@
     if (state.mode === 'select' && e.button === 0) {
       const hit = strokeAt(toWorld(e.clientX, e.clientY));
       if (hit) { selectStroke(hit); return; }
+      if (e.shiftKey) { startMarquee(e); return; }
     }
     deselect();
     if (state.mode === 'link') { state.linkFrom = null; setMode('select'); }
@@ -1232,6 +1373,11 @@
     if (e.key === ' ' && !gesture) {
       e.preventDefault();
       viewport.style.cursor = 'grabbing';
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      selectAllNodes();
       return;
     }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
@@ -1461,6 +1607,9 @@
   function finishLoad(doc) {
     state.edges = (doc.edges || []).filter(e => nodeById(e.from) && nodeById(e.to));
     state.draws = (doc.draws || []).filter(d => d && Array.isArray(d.points) && d.points.length);
+    state.selIds = [];
+    state.sel = null;
+    applySelection();
     renderDraws();
     if (doc.cam) state.cam = doc.cam;
     applyCam();
