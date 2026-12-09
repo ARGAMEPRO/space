@@ -298,6 +298,7 @@
       text.className = 'node-text';
       text.textContent = node.text;
       text.dataset.placeholder = 'текст';
+      text.title = 'двойной клик — изменить текст';
       if (!node.text) text.classList.add('is-empty');
       el.appendChild(text);
     }
@@ -352,6 +353,22 @@
       if (e.button !== 0) return;
       const text = el.querySelector('.node-text');
       if (text && text.isContentEditable) return;        // идёт правка текста
+
+      // двойной клик по тексту: считаем сами, потому что bringToFront
+      // переставляет узел в DOM и нативный dblclick не срабатывает
+      const doubleClick = node._tap
+        && performance.now() - node._tap.t < 350
+        && Math.hypot(e.clientX - node._tap.x, e.clientY - node._tap.y) < 9;
+      node._tap = doubleClick ? null : { t: performance.now(), x: e.clientX, y: e.clientY };
+
+      const emptyText = node.type === 'text' && !(node.text || '').trim();
+      if ((doubleClick || emptyText) && node.type === 'text'
+        && !e.target.dataset.handle && !e.target.dataset.port) {
+        e.stopPropagation();
+        editText(node, e.clientX, e.clientY);
+        return;
+      }
+
       e.stopPropagation();
 
       if (state.mode === 'link') {
@@ -373,13 +390,6 @@
       startDrag(node, e);
     });
 
-    el.addEventListener('dblclick', e => {
-      if (state.mode === 'draw') return;
-      if (node.type !== 'text') return;
-      if (e.target.closest('.handle,.port')) return;
-      e.stopPropagation();
-      editText(node);
-    });
   }
 
   /* ============================ выделение ============================ */
@@ -404,18 +414,32 @@
 
   /* ============================== тексты ============================= */
 
-  function editText(node) {
+  function editText(node, clickX, clickY) {
     const text = node.el.querySelector('.node-text');
     if (!text) return;
     select(node);
     text.contentEditable = 'true';
     text.classList.remove('is-empty');
     text.focus();
-    const range = document.createRange();
-    range.selectNodeContents(text);
+
     const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
+    let placed = false;
+
+    // ставим каретку туда, где кликнули; иначе выделяем всё
+    if (clickX != null && document.caretRangeFromPoint) {
+      const r = document.caretRangeFromPoint(clickX, clickY);
+      if (r && text.contains(r.startContainer)) {
+        sel.removeAllRanges();
+        sel.addRange(r);
+        placed = true;
+      }
+    }
+    if (!placed) {
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
 
     const onInput = () => {
       node.text = text.textContent;
@@ -1223,6 +1247,11 @@
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (undoDraw()) flash('отменено');
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === 'F2') && state.sel && state.sel.type === 'text') {
+      e.preventDefault();
+      editText(state.sel);
       return;
     }
     if (e.key.toLowerCase() === 't') { addText(centerOfView()); }
