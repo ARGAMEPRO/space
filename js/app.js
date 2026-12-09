@@ -40,7 +40,6 @@
   const bgGrid = document.getElementById('bgGrid');
   const fileInput = document.getElementById('file');
   const drawGroup = document.getElementById('drawGroup');
-  const drawDefs = document.getElementById('drawDefs');
   const drawPanel = document.getElementById('drawPanel');
   const themeBtn = document.getElementById('theme');
   const widthRange = document.getElementById('widthRange');
@@ -652,17 +651,25 @@
     }
 
     if (gesture.type === 'draw') {
-      if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
       const st = gesture.stroke;
       const p = toWorld(e.clientX, e.clientY);
 
-      if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
+      // мелкое дрожание мыши не считается движением и не сбрасывает паузу
+      const shift = Math.hypot(p.x - gesture.holdX, p.y - gesture.holdY) * state.cam.z;
+      if (shift > 3) {
+        gesture.holdX = p.x;
+        gesture.holdY = p.y;
+        if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
+      }
 
       if (st.mode === 'arrow' || st.straight) {
         st.points = [st.points[0], p];
       } else {
         const last = st.points[st.points.length - 1];
-        if (Math.hypot(p.x - last.x, p.y - last.y) * state.cam.z < 1.6) return;
+        if (Math.hypot(p.x - last.x, p.y - last.y) * state.cam.z < 1.6) {
+          armStraighten(st);
+          return;
+        }
         st.points.push(p);
       }
       armStraighten(st);
@@ -683,7 +690,7 @@
     }
   }
 
-  function onGestureUp() {
+  function onGestureUp(e) {
     if (!gesture) return;
     window.removeEventListener('pointermove', onGestureMove);
     viewport.classList.remove('is-panning');
@@ -699,6 +706,17 @@
     if (gesture.type === 'draw') {
       if (gesture.snapTimer) { clearTimeout(gesture.snapTimer); gesture.snapTimer = null; }
       const st = gesture.stroke;
+
+      // конец штриха ставим точно по точке отпускания, а не по последнему move
+      if (e && typeof e.clientX === 'number') {
+        const end = toWorld(e.clientX, e.clientY);
+        const last = st.points[st.points.length - 1];
+        if (last && Math.hypot(end.x - last.x, end.y - last.y) * state.cam.z > 1.2) {
+          if (st.mode === 'arrow' || st.straight) st.points = [st.points[0], end];
+          else st.points.push(end);
+        }
+      }
+
       if (st.mode === 'arrow') {
         const a = st.points[0], b = st.points[st.points.length - 1];
         if (Math.hypot(a.x - b.x, a.y - b.y) < 3) {
@@ -1056,40 +1074,10 @@
     return d;
   }
 
-  // наконечник рисуем маркером: он сам масштабируется по толщине
-  // и всегда сидит точно на конце штриха
-  function makeArrowMarker(st, NS) {
-    if (!drawDefs) return '';
-    const w = Math.max(1, st.width);
-    const headLen = 10 + w * 3;
-    const halfW = 5 + w * 1.2;
-    const id = 'arw-' + st.id;
-
-    const marker = document.createElementNS(NS, 'marker');
-    marker.setAttribute('id', id);
-    marker.setAttribute('viewBox', '0 0 10 10');
-    marker.setAttribute('refX', '10');
-    marker.setAttribute('refY', '5');
-    marker.setAttribute('markerWidth', (headLen / w).toFixed(3));
-    marker.setAttribute('markerHeight', ((halfW * 2) / w).toFixed(3));
-    marker.setAttribute('markerUnits', 'strokeWidth');
-    marker.setAttribute('orient', 'auto');
-    marker.setAttribute('overflow', 'visible');
-
-    const tip = document.createElementNS(NS, 'path');
-    tip.setAttribute('d', 'M0,0 L10,5 L0,10 Z');
-    tip.setAttribute('fill', st.color);
-    marker.appendChild(tip);
-    drawDefs.appendChild(marker);
-
-    return `url(#${id})`;
-  }
-
   function renderDraws() {
     if (!drawGroup) return;
     const NS = 'http://www.w3.org/2000/svg';
     drawGroup.innerHTML = '';
-    if (drawDefs) drawDefs.innerHTML = '';
 
     for (const st of state.draws) {
       const pts = st.points;
@@ -1099,10 +1087,26 @@
       wrap.setAttribute('class', 'stroke-wrap');
 
       let d;
+      let head = null;
       if (st.mode === 'arrow') {
         const a = pts[0], b = pts[pts.length - 1];
         if (a.x === b.x && a.y === b.y) continue;
-        d = `M${a.x},${a.y} L${b.x},${b.y}`;
+
+        const w = Math.max(1, st.width);
+        const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        const ux = (b.x - a.x) / len;
+        const uy = (b.y - a.y) / len;
+
+        // голова: острие ровно в конце, основание ближе к началу
+        const headLen = Math.min(12 + w * 3.2, len * 0.8);
+        const halfW = Math.min(5 + w * 1.05, headLen * 0.7);
+        const bx = b.x - ux * headLen;
+        const by = b.y - uy * headLen;
+        const nx = -uy, ny = ux; // нормаль
+
+        // штрих уходит под головку, чтобы её острие осталось острым
+        d = `M${a.x},${a.y} L${b.x - ux * headLen * 0.9},${b.y - uy * headLen * 0.9}`;
+        head = `M${b.x},${b.y} L${bx + nx * halfW},${by + ny * halfW} L${bx - nx * halfW},${by - ny * halfW} Z`;
       } else {
         d = strokePath(pts);
       }
@@ -1120,9 +1124,12 @@
       }
       wrap.appendChild(line);
 
-      if (st.mode === 'arrow') {
-        const markerURL = makeArrowMarker(st, NS);
-        if (markerURL) line.setAttribute('marker-end', markerURL);
+      if (head) {
+        const tip = document.createElementNS(NS, 'path');
+        tip.setAttribute('d', head);
+        tip.setAttribute('fill', st.color);
+        tip.setAttribute('class', 'stroke-head' + (state.selDraw === st.id ? ' is-sel' : ''));
+        wrap.appendChild(tip);
       }
 
       drawGroup.appendChild(wrap);
@@ -1217,7 +1224,10 @@
     renderEdges();
     renderDraws();
 
-    gesture = { type: 'draw', stroke: st };
+    gesture = {
+      type: 'draw', stroke: st, snapTimer: null,
+      holdX: st.points[0].x, holdY: st.points[0].y,
+    };
     armStraighten(st);
     window.addEventListener('pointermove', onGestureMove);
     window.addEventListener('pointerup', onGestureUp, { once: true });
@@ -1226,11 +1236,10 @@
   // если задержать кнопку на месте, штрих выпрямляется
   function armStraighten(st) {
     if (!gesture || gesture.type !== 'draw') return;
-    if (gesture.snapTimer) clearTimeout(gesture.snapTimer);
+    if (gesture.snapTimer || st.mode === 'arrow' || st.straight) return;
     gesture.snapTimer = setTimeout(() => {
       if (!gesture || gesture.type !== 'draw' || gesture.stroke !== st) return;
       gesture.snapTimer = null;
-      if (st.mode === 'arrow' || st.straight) return;
 
       const a = st.points[0];
       const b = st.points[st.points.length - 1];
@@ -1241,7 +1250,7 @@
       st.straight = true;
       renderDraws();
       flash('прямая');
-    }, 550);
+    }, 450);
   }
 
   /* =========================== рамка выделения ======================= */
